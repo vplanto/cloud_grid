@@ -1,0 +1,178 @@
+<!-- Privacy-first aggregate reading metrics (0 cookies, 0 storage, 0 PII) -->
+<script>
+(function () {
+  var ENDPOINT = "https://course-pulse.vitaly-platonov.workers.dev/v1/r";
+  if (!ENDPOINT || ENDPOINT.indexOf("REPLACE_WITH_") !== -1) return;
+  var host = location.hostname;
+  if (location.protocol === "file:" || host === "localhost" || host === "127.0.0.1" || host === "") return;
+
+  var course = "{{ site.baseurl | remove_first: '/' | strip }}";
+  if (!course) return;
+
+  var root = document.querySelector(".markdown-body") || document.querySelector("article") || document.body;
+  var headings = Array.prototype.slice.call(root.querySelectorAll("h2[id]")).slice(0, 60);
+  var secMap = {};
+  var secList = [];
+
+  headings.forEach(function (h, idx) {
+    var id = (h.id || "").slice(0, 120);
+    if (!id || secMap[id]) return;
+    var title = (h.textContent || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    var rec = { i: id, n: title, o: idx, r: 0, w: 0, tc: 0, dt: 0, cp: 0, el: h };
+    secMap[id] = rec;
+    secList.push(rec);
+  });
+
+  function nearestSection(el) {
+    if (!secList.length || !el) return null;
+    var found = null;
+    for (var k = 0; k < secList.length; k++) {
+      var pos = secList[k].el.compareDocumentPosition(el);
+      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+        found = secList[k];
+      } else {
+        break;
+      }
+    }
+    return found;
+  }
+
+  var activeSec = null;
+  var visibleSet = new Set();
+
+  if ("IntersectionObserver" in window && secList.length) {
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        var rec = secMap[entry.target.id];
+        if (!rec) return;
+        if (entry.isIntersecting) {
+          rec.r = 1;
+          visibleSet.add(rec);
+        } else {
+          visibleSet.delete(rec);
+        }
+      });
+      if (visibleSet.size > 0) {
+        var first = null;
+        visibleSet.forEach(function (r) {
+          if (!first || r.o < first.o) first = r;
+        });
+        activeSec = first;
+      }
+    }, { rootMargin: "0px 0px -35% 0px", threshold: 0.01 });
+
+    secList.forEach(function (rec) { io.observe(rec.el); });
+  }
+
+  var activeSeconds = 0;
+  var maxScroll = 0;
+  var scrollTimer = null;
+
+  function updateScroll() {
+    var doc = document.documentElement;
+    var total = Math.max(doc.scrollHeight, document.body.scrollHeight) - window.innerHeight;
+    var pct = total <= 0 ? 100 : Math.min(100, Math.round((window.scrollY / total) * 100));
+    if (pct > maxScroll) maxScroll = pct;
+
+    if (secList.length) {
+      var topOffset = window.innerHeight * 0.35;
+      var current = null;
+      for (var k = 0; k < secList.length; k++) {
+        var rect = secList[k].el.getBoundingClientRect();
+        if (rect.top <= topOffset) {
+          current = secList[k];
+          current.r = 1;
+        } else {
+          break;
+        }
+      }
+      if (current) activeSec = current;
+    }
+  }
+
+  window.addEventListener("scroll", function () {
+    if (scrollTimer) return;
+    scrollTimer = setTimeout(function () {
+      scrollTimer = null;
+      updateScroll();
+    }, 250);
+  }, { passive: true });
+  updateScroll();
+
+  var tick = setInterval(function () {
+    if (document.visibilityState !== "visible") return;
+    activeSeconds += 1;
+    if (activeSec) activeSec.w += 1;
+  }, 1000);
+
+  root.addEventListener("click", function (e) {
+    var a = e.target && e.target.closest ? e.target.closest('a[href^="#"]') : null;
+    if (!a) return;
+    var targetId = decodeURIComponent((a.getAttribute("href") || "").slice(1));
+    if (secMap[targetId]) secMap[targetId].tc += 1;
+  }, { passive: true });
+
+  root.querySelectorAll("details").forEach(function (det) {
+    det.addEventListener("toggle", function () {
+      if (!det.open) return;
+      var sec = nearestSection(det);
+      if (sec) sec.dt += 1;
+    });
+  });
+
+  root.addEventListener("copy", function () {
+    var sel = window.getSelection && window.getSelection();
+    if (!sel || !sel.anchorNode) return;
+    var node = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
+    if (!node || !node.closest || !node.closest("pre")) return;
+    var sec = nearestSection(node);
+    if (sec) sec.cp += 1;
+  }, { passive: true });
+
+  var sent = false;
+  function flush() {
+    if (sent) return;
+    sent = true;
+    clearInterval(tick);
+    updateScroll();
+
+    var refHost = "";
+    if (document.referrer) {
+      try { refHost = new URL(document.referrer).hostname; } catch (e) {}
+    }
+    var w = window.innerWidth || 1200;
+    var device = w < 768 ? "mobile" : (w < 1024 ? "tablet" : "desktop");
+    var lang = location.pathname.indexOf("/en/") !== -1 ? "en" : (document.documentElement.lang || "uk").slice(0, 5);
+
+    var secPayload = [];
+    for (var k = 0; k < secList.length; k++) {
+      var s = secList[k];
+      if (s.r || s.w || s.tc || s.dt || s.cp) {
+        secPayload.push({ i: s.i, n: s.n, o: s.o, r: s.r, w: s.w, tc: s.tc, dt: s.dt, cp: s.cp });
+      }
+    }
+
+    var body = JSON.stringify({
+      c: course,
+      p: location.pathname,
+      l: lang,
+      d: device,
+      r: refHost,
+      t: activeSeconds,
+      s: maxScroll,
+      sec: secPayload
+    });
+
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "text/plain" }));
+    } else if (window.fetch) {
+      fetch(ENDPOINT, { method: "POST", body: body, keepalive: true, mode: "cors" }).catch(function () {});
+    }
+  }
+
+  window.addEventListener("pagehide", flush);
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") flush();
+  });
+})();
+</script>
